@@ -96,7 +96,8 @@ deploy_local() {
   [[ $kind != container ]] && run+=(--restart unless-stopped --security-opt no-new-privileges)
   local args=()
   [[ -n $not_dry ]] && args+=("--not-dry=$not_dry")
-  "$engine" "${run[@]}" "$IMAGE" "${args[@]}" >/dev/null
+  # ${args[@]+...}: bash 3.2 (macOS) treats an empty array as unset under set -u.
+  "$engine" "${run[@]}" "$IMAGE" ${args[@]+"${args[@]}"} >/dev/null
 
   # The service exits at once on bad configuration, so check it's still up.
   sleep 5
