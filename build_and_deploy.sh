@@ -122,7 +122,7 @@ main() {
   done
   cd "$(dirname "$0")"
   [[ -f $ENV_FILE ]] || die "$ENV_FILE is missing; copy it from $ENV_FILE.example"
-  [[ -f $ROOMS_FILE ]] || die "$ROOMS_FILE is missing; see deploy/planningbee.example.yaml"
+  [[ -f $ROOMS_FILE ]] || die "$ROOMS_FILE is missing; see deploy/planningbee.yaml.example"
   VERSION=${PLANNINGBEE_VERSION:-$(git describe --always --dirty 2>/dev/null || echo dev)}
   if [[ $host == localhost ]]; then
     deploy_local

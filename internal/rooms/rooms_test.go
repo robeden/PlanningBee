@@ -6,7 +6,7 @@ import (
 )
 
 func TestExampleFileLoads(t *testing.T) {
-	f, err := Load("../../deploy/planningbee.example.yaml")
+	f, err := Load("../../deploy/planningbee.yaml.example")
 	if err != nil {
 		t.Fatal(err)
 	}

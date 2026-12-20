@@ -26,7 +26,7 @@ rooms:
       hvac_quiet: { event: { mode: Quiet, optional: true } }
 ```
 
-[`deploy/planningbee.example.yaml`](../deploy/planningbee.example.yaml) shows
+[`deploy/planningbee.yaml.example`](../deploy/planningbee.yaml.example) shows
 every option with comments.
 
 - **`sleep`**: nightly window (`HH:MM`, on the half hour, wrapping midnight)

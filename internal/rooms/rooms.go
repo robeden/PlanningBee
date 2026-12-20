@@ -1,6 +1,6 @@
 // Package rooms loads the data file that ties Planning Center rooms to ecobee
 // thermostats and says which comfort setting to use when. The file is YAML
-// (so JSON works too). See deploy/planningbee.example.yaml and
+// (so JSON works too). See deploy/planningbee.yaml.example and
 // docs/configuration.md.
 package rooms
 

@@ -5,5 +5,5 @@
 # Local ecobee token cache
 .token-cache.json
 
-# Local rooms file (see deploy/planningbee.example.yaml)
+# Local rooms file (see deploy/planningbee.yaml.example)
 planningbee.yaml
