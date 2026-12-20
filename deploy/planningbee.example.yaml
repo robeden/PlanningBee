@@ -1,0 +1,41 @@
+# Example rooms file showing every option. See docs/configuration.md.
+
+# Nightly window (HH:MM on the half hour, may wrap midnight) when managed
+# thermostats use their sleep setting. Quote times so YAML keeps them as text.
+sleep:
+  start: "19:00"
+  end: "07:00"
+
+# Optional per-thermostat settings, by ecobee name.
+thermostats:
+  Gym:
+    sleep: Sleep          # the default when omitted
+  Sanctuary Foyer:
+    sleep: null           # no sleep setting: Away overnight
+
+rooms:
+  Sanctuary:              # the Planning Center room name
+    thermostats:          # ecobee thermostat names; each in one room only
+      - Sanctuary Front North
+      - Sanctuary Front South
+      - Sanctuary Rear North
+      - Sanctuary Rear South
+      - Sanctuary Foyer
+    # Before each booking. Either "mode", or "mode_heat" and "mode_cool"
+    # picked by the thermostat's HVAC mode.
+    warmup:
+      minutes: 60
+      mode_heat: Heat Pre
+      mode_cool: Cool Pre
+
+  Gym:
+    thermostats: [Gym]
+    warmup: { minutes: 30, mode_heat: Heat Pre, mode_cool: Cool Pre }
+    event: { mode: Home } # during bookings; Home is the default
+    # Planning Center event tags that change "event" and/or "warmup".
+    tags:
+      Homeschool:
+        event: { mode: Homeschool }
+      hvac_quiet:
+        # optional: thermostats without Quiet use the room's event setting.
+        event: { mode: Quiet, optional: true }

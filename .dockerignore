@@ -1,0 +1,5 @@
+.git
+*.env
+.env*
+.token-cache.json
+bin

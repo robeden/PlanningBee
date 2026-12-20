@@ -1,0 +1,6 @@
+# Secrets
+*.env
+.env*
+
+# Local ecobee token cache
+.token-cache.json
