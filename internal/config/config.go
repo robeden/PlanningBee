@@ -21,7 +21,11 @@ type Config struct {
 	HealthcheckURL               string
 	PushoverToken, PushoverUser  string
 	PushoverVerbose              bool
-	PCOBaseURL, EcobeeBaseURL    string // overrides for testing
+	// ThermostatPasscode is the 4-digit passcode set on thermostats during
+	// events with the rooms file's passcode_enable_tag and weekly defaults
+	// with passcode_lock; "" turns that off.
+	ThermostatPasscode        string
+	PCOBaseURL, EcobeeBaseURL string // overrides for testing
 }
 
 // Load reads configuration using getenv (os.Getenv in production).
@@ -37,6 +41,11 @@ type Config struct {
 //	                                    may also be given as NAME_FILE)
 //	PUSHOVER_VERBOSE                    "true" to also send a message after
 //	                                    every successful sync
+//	THERMOSTAT_PASSCODE                 4 digits; locks thermostats during
+//	                                    events with the rooms file's
+//	                                    passcode_enable_tag and weekly
+//	                                    defaults with passcode_lock (optional;
+//	                                    may also be given as NAME_FILE)
 func Load(getenv func(string) string) (Config, error) {
 	var errs []error
 	c := Config{
@@ -88,7 +97,27 @@ func Load(getenv func(string) string) (Config, error) {
 	if (c.PushoverToken == "") != (c.PushoverUser == "") {
 		errs = append(errs, errors.New("set both PUSHOVER_TOKEN and PUSHOVER_USER, or neither"))
 	}
+
+	if c.ThermostatPasscode, err = secret(getenv, "THERMOSTAT_PASSCODE"); err != nil {
+		errs = append(errs, err)
+	} else if c.ThermostatPasscode != "" && !validPasscode(c.ThermostatPasscode) {
+		// The value is a secret, so the error doesn't repeat it.
+		errs = append(errs, errors.New("THERMOSTAT_PASSCODE must be exactly 4 digits (0-9)"))
+	}
 	return c, errors.Join(errs...)
+}
+
+// validPasscode reports whether s is 4 ASCII digits.
+func validPasscode(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // secret reads NAME, or the contents of the file named by NAME_FILE. Both

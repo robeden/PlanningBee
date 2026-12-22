@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,7 +21,10 @@ type fakeAPI struct {
 	tokens  atomic.Int32
 	expire  atomic.Bool
 	patches []ScheduleUpdate
-	srv     *httptest.Server
+	access  []string // accessControl PATCH bodies
+	// accessStatus, if set, is the status code PATCH accessControl answers.
+	accessStatus int
+	srv          *httptest.Server
 }
 
 func newFake(t *testing.T) *fakeAPI {
@@ -63,6 +67,20 @@ func newFake(t *testing.T) *fakeAPI {
 				t.Errorf("bad patch body %s", body)
 			}
 			f.patches = append(f.patches, u)
+			fmt.Fprintf(w, `{"status":"success","data":%s}`, body)
+		case r.Method == http.MethodGet && r.URL.Path == "/thermostats/1/accessControl":
+			// Unwrapped, as the GET reference documents it.
+			fmt.Fprint(w, `{"enabled":true,"passcode":"****","passcodeProtected":{"temperature":true,"systemMode":true,"schedule":true,"vacation":true,"other":true}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/thermostats/2/accessControl":
+			fmt.Fprint(w, `{"status":"success","data":{"enabled":false}}`)
+		case r.Method == http.MethodPatch && r.URL.Path == "/thermostats/1/accessControl":
+			body, _ := io.ReadAll(r.Body)
+			f.access = append(f.access, string(body))
+			if f.accessStatus != 0 {
+				w.WriteHeader(f.accessStatus)
+				fmt.Fprintf(w, `{"status":"fail","data":{"echo":%s}}`, body)
+				return
+			}
 			fmt.Fprintf(w, `{"status":"success","data":%s}`, body)
 		default:
 			http.NotFound(w, r)
@@ -230,5 +248,109 @@ func TestOnlyExactExpiryBodyCountsAsExpired(t *testing.T) {
 	}
 	if isExpired(http.StatusForbidden, []byte(`{"exp":"token expired"}`)) {
 		t.Error("403 counted as expired")
+	}
+}
+
+func TestAccessControlReadsWrappedAndUnwrapped(t *testing.T) {
+	f := newFake(t)
+	c := NewClient("id", "secret", WithBaseURL(f.srv.URL))
+	a, err := c.AccessControl(context.Background(), "1")
+	if err != nil || !a.Enabled || !a.Protected.All() {
+		t.Fatalf("unwrapped: %v, %v", a, err)
+	}
+	a, err = c.AccessControl(context.Background(), "2")
+	if err != nil || a.Enabled || a.Protected != nil {
+		t.Fatalf("wrapped: %v, %v", a, err)
+	}
+}
+
+func TestSetAccessControlRequiresAllowWritesAndMasksPasscode(t *testing.T) {
+	f := newFake(t)
+	c := NewClient("id", "secret", WithBaseURL(f.srv.URL))
+	lock := AccessControl{Enabled: true, Passcode: "4321", Protected: &PasscodeProtected{true, true, true, true, true}}
+	if err := c.SetAccessControl(context.Background(), "1", lock); !errors.Is(err, ErrNotWritable) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.access) != 0 || f.tokens.Load() != 0 {
+		t.Fatal("request sent for a thermostat not enabled for writes")
+	}
+	c.AllowWrites("1")
+	if err := c.SetAccessControl(context.Background(), "1", lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetAccessControl(context.Background(), "1", AccessControl{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`{"enabled":true,"passcode":"4321","passcodeProtected":{"temperature":true,"systemMode":true,"schedule":true,"vacation":true,"other":true}}`,
+		`{"enabled":false}`,
+	}
+	if fmt.Sprint(f.access) != fmt.Sprint(want) {
+		t.Fatalf("bodies = %q\nwant %q", f.access, want)
+	}
+
+	f.accessStatus = http.StatusUnprocessableEntity
+	err := c.SetAccessControl(context.Background(), "1", lock)
+	if err == nil || strings.Contains(err.Error(), "4321") || Retryable(err) {
+		t.Fatalf("err = %v (must mask the passcode and not be retryable)", err)
+	}
+	if s := fmt.Sprint(lock); strings.Contains(s, "4321") {
+		t.Fatalf("String() shows the passcode: %s", s)
+	}
+}
+
+func TestRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{&APIError{StatusCode: 500}, true},
+		{&APIError{StatusCode: 503}, true},
+		{&APIError{StatusCode: 429}, true},
+		{fmt.Errorf("wrapped: %w", &APIError{StatusCode: 502}), true},
+		{&APIError{StatusCode: 400}, false},
+		{&APIError{StatusCode: 401}, false},
+		{&APIError{StatusCode: 403}, false},
+		{&APIError{StatusCode: 404}, false},
+		{&APIError{StatusCode: 422}, false},
+		{ErrTokenCooldown, true},
+		{fmt.Errorf("%w: 1", ErrNotWritable), false},
+		{context.Canceled, false},
+		{errors.New("ecobee: PATCH /x: connection refused"), true},
+		{nil, false},
+	} {
+		if got := Retryable(tc.err); got != tc.want {
+			t.Errorf("Retryable(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestWritesToOneThermostatAreSpaced(t *testing.T) {
+	const gap = 80 * time.Millisecond
+	f := newFake(t)
+	c := NewClient("id", "secret", WithBaseURL(f.srv.URL), WithWriteInterval(gap))
+	c.AllowWrites("1", "other")
+	ctx := context.Background()
+	u := ScheduleUpdate{Days: []string{"sunday"}, First: "08:00", Last: "09:30", Ref: "home"}
+	if err := c.UpdateSchedule(ctx, "1", u); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	c.UpdateSchedule(ctx, "other", u) // the fake doesn't know it; only the time matters
+	if d := time.Since(start); d >= gap/2 {
+		t.Errorf("a write to another thermostat waited %v", d)
+	}
+	if err := c.UpdateSchedule(ctx, "1", u); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < gap*9/10 {
+		t.Errorf("second write to the same thermostat came after only %v", d)
+	}
+
+	c.writeInterval = time.Hour
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := c.UpdateSchedule(canceled, "1", u); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want canceled while waiting", err)
 	}
 }

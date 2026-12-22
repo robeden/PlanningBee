@@ -72,7 +72,7 @@ func TestReportPingsAndAlertsOncePerProblem(t *testing.T) {
 
 func TestDisabledChannelsSendNothing(t *testing.T) {
 	(&Reporter{PushoverVerbose: true}).Report(context.Background(), errors.New("x"), "", "")
-	(&Reporter{PushoverVerbose: true}).Report(context.Background(), nil, "Mo 1-2", "") // must not panic or send
+	(&Reporter{PushoverVerbose: true}).Report(context.Background(), nil, "  Mo 1-2 - Home (Gym)", "") // must not panic or send
 }
 
 func TestVerboseMessages(t *testing.T) {
@@ -89,22 +89,39 @@ func TestVerboseMessages(t *testing.T) {
 	}
 	ctx := context.Background()
 	r.Report(ctx, nil, "", "")
-	r.Report(ctx, nil, "Mo 1-2, Tu 3-5,7-8", "")
-	r.Report(ctx, errors.New("boom"), "Mo 1-2", "")
+	r.Report(ctx, nil, "  Mo 1-2 - Home (Gym)\n  Tu 3-5 - Away (Gym)", "")
+	r.Report(ctx, errors.New("boom"), "  Mo 1-2 - Home (Gym)", "")
 	r.Report(ctx, nil, "", "")
-	r.Report(ctx, nil, "", "Mo 13-14, Tu 15-17,19-20")
-	r.Report(ctx, nil, "Mo 1-2", "Tu 3-4")
+	r.Report(ctx, nil, "", "  Mo 13-14 - Home (Gym)\n  Tu 15-17 - Away (Gym)")
+	r.Report(ctx, nil, "  Mo 1-2 - Home (Gym)", "  Tu 3-4 - Sleep (Gym)")
 
 	want := []string{
 		"/pushover PlanningBee [-2] Sync complete, no changes",
-		"/pushover PlanningBee [-1] Sync complete, with changes: Mo 1-2, Tu 3-5,7-8",
+		"/pushover PlanningBee [-1] Sync complete, with changes:\n  Mo 1-2 - Home (Gym)\n  Tu 3-5 - Away (Gym)",
 		"/pushover PlanningBee sync failed",
 		"/pushover PlanningBee sync recovered",
 		"/pushover PlanningBee [-2] Sync complete, no changes",
-		"/pushover PlanningBee [-1] Dry run sync complete, would have changed: Mo 13-14, Tu 15-17,19-20",
-		"/pushover PlanningBee [-1] Sync complete, with changes: Mo 1-2; dry run would have changed: Tu 3-4",
+		"/pushover PlanningBee [-1] Dry run sync complete, would have changed:\n  Mo 13-14 - Home (Gym)\n  Tu 15-17 - Away (Gym)",
+		"/pushover PlanningBee [-1] Sync complete, with changes:\n  Mo 1-2 - Home (Gym)\nDry run would have changed:\n  Tu 3-4 - Sleep (Gym)",
 	}
 	if fmt.Sprint(rec.calls) != fmt.Sprint(want) {
 		t.Fatalf("calls = %q\nwant    %q", rec.calls, want)
+	}
+}
+
+func TestAlert(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+	r := &Reporter{PushoverToken: "tok", PushoverUser: "user", PushoverEndpoint: srv.URL + "/pushover",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if err := r.Alert(context.Background(), "PlanningBee passcode", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Reporter{}).Alert(context.Background(), "t", "m"); err != nil {
+		t.Fatal(err) // disabled: sends nothing
+	}
+	if fmt.Sprint(rec.calls) != "[/pushover PlanningBee passcode]" {
+		t.Fatalf("calls = %q", rec.calls)
 	}
 }

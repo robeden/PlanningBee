@@ -281,3 +281,65 @@ func TestMultiDayEventInProgressKeepsOnlyToday(t *testing.T) {
 		t.Errorf("Sunday blocks kept")
 	}
 }
+
+func TestWeeklyDefaultGivesWayToEventsAndWarmups(t *testing.T) {
+	room := sanctuary
+	room.Event = &rooms.Mode{Mode: "Quiet"}
+	in := input(now, room, "heat", 65,
+		Booking{Event: "Service", Start: at(2026, 11, 29, 10, 0), End: at(2026, 11, 29, 11, 0)})
+	in.Defaults = []rooms.WeeklyDefault{{Day: "Sunday", Start: "8:00", End: "13:00", Setting: "Home"}}
+	w := Build(in)
+	expect(t, w, time.Sunday, "07:30", "Away",
+		"Home", "Home", "Heat Pre", "Heat Pre", "Quiet", "Quiet", "Home", "Home", "Home", "Home", "Away")
+	expect(t, w, time.Monday, "08:00", "Away")
+	if r := w[time.Sunday][16].Reason; r != "weekly default" {
+		t.Errorf("reason = %q", r)
+	}
+}
+
+func TestWeeklyDefaultOverridesSleepAndIsNotKept(t *testing.T) {
+	in := input(now, sanctuary, "heat", 65) // Saturday 10:10
+	in.Defaults = []rooms.WeeklyDefault{
+		{Day: "Saturday", Start: "06:00", End: "11:00", Setting: "Home"},
+		{Day: "Saturday", Start: "20:00", End: "24:00", Setting: "Home"},
+	}
+	w := Build(in)
+	expect(t, w, time.Saturday, "05:30", "Sleep", "Home", "Home", "Home")
+	expect(t, w, time.Saturday, "10:30", "Home", "Away")
+	expect(t, w, time.Saturday, "19:30", "Sleep", "Home")
+	expect(t, w, time.Saturday, "23:30", "Home")
+	expect(t, w, time.Sunday, "00:00", "Sleep")
+	if w[time.Saturday][20].Keep {
+		t.Error("a default under way was marked Keep")
+	}
+}
+
+func TestWeeklyDefaultOnDaylightSavingDay(t *testing.T) {
+	in := input(at(2026, 3, 7, 10, 0), sanctuary, "heat", 65) // clocks change Mar 8
+	in.Defaults = []rooms.WeeklyDefault{{Day: "Sunday", Start: "8:00", End: "9:00", Setting: "Home"}}
+	expect(t, Build(in), time.Sunday, "07:30", "Away", "Home", "Home", "Away")
+}
+
+func TestAutoModeUsesOutsideTemperatureAtEventStart(t *testing.T) {
+	in := input(now, sanctuary, "auto", 75, // warm inside, which is ignored
+		Booking{Event: "Cold", Start: at(2026, 11, 29, 9, 0), End: at(2026, 11, 29, 10, 0)},
+		Booking{Event: "Warm", Start: at(2026, 11, 30, 9, 0), End: at(2026, 11, 30, 10, 0)})
+	in.Cutoff = 55
+	in.Outdoor = func(t time.Time) float64 {
+		if t.Equal(at(2026, 11, 30, 9, 0)) {
+			return 55.1
+		}
+		return 55
+	}
+	w := Build(in)
+	expect(t, w, time.Sunday, "08:00", "Heat Pre", "Heat Pre", "Home")
+	expect(t, w, time.Monday, "08:00", "Cool Pre", "Cool Pre", "Home")
+	if r := w[time.Sunday][16].Reason; r != "warmup: Cold (outside 55°F)" {
+		t.Errorf("reason = %q", r)
+	}
+	if r := w[time.Sunday][18].Reason; r != "Cold" {
+		t.Errorf("reason = %q", r)
+	}
+	in.Thermostat.HVACMode = "cool"
+	expect(t, Build(in), time.Sunday, "08:00", "Cool Pre")
+}

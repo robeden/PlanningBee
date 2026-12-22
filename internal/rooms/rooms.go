@@ -28,11 +28,25 @@ var DefaultEvent = Mode{Mode: "Home"}
 // Away is the comfort setting for every block with nothing else in it.
 const Away = "Away"
 
+// DefaultHeatCoolCutoff is the heat_cool_cutoff used when the file has none.
+const DefaultHeatCoolCutoff = 60.0
+
 // File is the parsed data file.
 type File struct {
 	Sleep       SleepWindow                 `json:"sleep"`
 	Thermostats map[string]ThermostatConfig `json:"thermostats"`
 	Rooms       map[string]Room             `json:"rooms"`
+	// PasscodeEnableTag names a Planning Center event tag: thermostats in a
+	// room booked by an event with it are passcode locked from setup until
+	// the event ends (not through teardown), and unlocked otherwise. Needs
+	// THERMOSTAT_PASSCODE too; "" turns this off.
+	PasscodeEnableTag string `json:"passcode_enable_tag"`
+	// WeeklyDefaults are times rooms are in use without a calendar event.
+	WeeklyDefaults []WeeklyDefault `json:"weekly_defaults"`
+	// HeatCoolCutoff is an outside temperature in degrees F. A thermostat in
+	// auto mode uses mode_cool for events starting when it is warmer outside,
+	// and mode_heat otherwise. Read it with Cutoff.
+	HeatCoolCutoff *float64 `json:"heat_cool_cutoff"`
 }
 
 // SleepWindow is when the sleep comfort setting applies, every night, as
@@ -234,6 +248,7 @@ func (f *File) validate() error {
 	if len(f.Rooms) == 0 {
 		errs = append(errs, errors.New("no rooms"))
 	}
+	f.PasscodeEnableTag = strings.TrimSpace(f.PasscodeEnableTag)
 	owner := map[string]string{} // thermostat -> room
 	for _, name := range sortedKeys(f.Rooms) {
 		r := f.Rooms[name]
@@ -270,6 +285,10 @@ func (f *File) validate() error {
 			}
 		}
 	}
+	if c := f.Cutoff(); c < -50 || c > 150 {
+		errs = append(errs, fmt.Errorf("heat_cool_cutoff: %g: want degrees Fahrenheit between -50 and 150", c))
+	}
+	errs = append(errs, f.validateDefaults()...)
 	for t := range f.Thermostats {
 		if _, ok := owner[t]; !ok {
 			errs = append(errs, fmt.Errorf("thermostats[%q] isn't in any room", t))
@@ -287,6 +306,39 @@ func validateWarmup(where string, w Warmup) []error {
 		errs = append(errs, fmt.Errorf("%s: %w", where, err))
 	}
 	return errs
+}
+
+// Cutoff returns HeatCoolCutoff or its default.
+func (f *File) Cutoff() float64 {
+	if f.HeatCoolCutoff == nil {
+		return DefaultHeatCoolCutoff
+	}
+	return *f.HeatCoolCutoff
+}
+
+// modes returns every mode the room can use.
+func (r Room) modes() []Mode {
+	modes := []Mode{DefaultEvent}
+	if r.Event != nil {
+		modes[0] = *r.Event
+	}
+	if r.Warmup != nil {
+		modes = append(modes, r.Warmup.Mode)
+	}
+	for _, o := range r.Tags {
+		if o.Event != nil {
+			modes = append(modes, *o.Event)
+		}
+		if o.Warmup != nil {
+			modes = append(modes, o.Warmup.Mode)
+		}
+	}
+	return modes
+}
+
+// SplitsHeatCool reports whether the room has any mode_heat and mode_cool.
+func (r Room) SplitsHeatCool() bool {
+	return slices.ContainsFunc(r.modes(), func(m Mode) bool { return m.Mode == "" })
 }
 
 // Managed returns every thermostat name the file manages, sorted.
@@ -330,24 +382,13 @@ func (f *File) settingsFor(thermostat string, optional bool) []string {
 	if s := f.Thermostats[thermostat].SleepSetting(); s != "" && !optional {
 		set[s] = true
 	}
-	if _, r, ok := f.RoomOf(thermostat); ok {
-		ev := DefaultEvent
-		if r.Event != nil {
-			ev = *r.Event
-		}
-		modes := []Mode{ev}
-		if r.Warmup != nil {
-			modes = append(modes, r.Warmup.Mode)
-		}
-		for _, o := range r.Tags {
-			if o.Event != nil {
-				modes = append(modes, *o.Event)
-			}
-			if o.Warmup != nil {
-				modes = append(modes, o.Warmup.Mode)
+	if room, r, ok := f.RoomOf(thermostat); ok {
+		if !optional {
+			for _, d := range f.DefaultsFor(room) {
+				set[d.Setting] = true
 			}
 		}
-		for _, m := range modes {
+		for _, m := range r.modes() {
 			if m.Optional != optional {
 				continue
 			}
@@ -359,8 +400,12 @@ func (f *File) settingsFor(thermostat string, optional bool) []string {
 	return sortedKeys(set)
 }
 
-// ParseClock parses "HH:MM" on the half hour into minutes after midnight.
+// ParseClock parses "HH:MM" (or "H:MM") on the half hour into minutes after
+// midnight.
 func ParseClock(s string) (int, error) {
+	if len(s) == 4 && s[1] == ':' {
+		s = "0" + s
+	}
 	var h, m int
 	if len(s) != 5 || s[2] != ':' {
 		return 0, fmt.Errorf("%q: want HH:MM", s)

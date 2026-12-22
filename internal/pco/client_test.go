@@ -64,11 +64,14 @@ func TestBookingsSpanEventTimesAndCarryTagsAndCanceled(t *testing.T) {
 			if r.URL.Query().Get("include") != "event,event_times,tags" {
 				t.Errorf("include = %q", r.URL.Query().Get("include"))
 			}
+			// As Planning Center sends it: the instance spans every event
+			// time, and the event itself is one of them.
 			fmt.Fprint(w, `{"data":{"type":"EventInstance","id":"i1","attributes":{"name":"Lord's Supper","all_day_event":false,
-				"canceled":false,"starts_at":"2026-11-29T15:00:00Z","ends_at":"2026-11-29T15:45:00Z"}},
+				"canceled":false,"starts_at":"2026-11-29T14:30:00Z","ends_at":"2026-11-29T16:15:00Z"}},
 				"included":[
 				{"type":"Event","id":"e1","attributes":{"name":"Lord's Supper","approval_status":"A"}},
 				{"type":"EventTime","id":"t1","attributes":{"name":"Setup","starts_at":"2026-11-29T14:30:00Z","ends_at":"2026-11-29T15:00:00Z"}},
+				{"type":"EventTime","id":"t0","attributes":{"name":"Lord's Supper","starts_at":"2026-11-29T15:00:00Z","ends_at":"2026-11-29T15:45:00Z"}},
 				{"type":"EventTime","id":"t2","attributes":{"name":"Teardown","starts_at":"2026-11-29T15:45:00Z","ends_at":"2026-11-29T16:15:00Z"}},
 				{"type":"Tag","id":"g1","attributes":{"name":"Worship"}}]}`)
 		case "/calendar/v2/event_instances/i2":
@@ -97,8 +100,27 @@ func TestBookingsSpanEventTimesAndCarryTagsAndCanceled(t *testing.T) {
 	if !b.Start.Equal(time.Date(2026, 11, 29, 14, 30, 0, 0, time.UTC)) || !b.End.Equal(time.Date(2026, 11, 29, 16, 15, 0, 0, time.UTC)) {
 		t.Fatalf("span = %v - %v, want setup to teardown", b.Start, b.End)
 	}
+	// The event's own time (15:00-15:45) ends where teardown begins.
+	if !b.EventEnd.Equal(time.Date(2026, 11, 29, 15, 45, 0, 0, time.UTC)) {
+		t.Fatalf("EventEnd = %v, want the end before teardown", b.EventEnd)
+	}
+	// Without a teardown time, the event runs to the end of the booking.
+	if !got[2].EventEnd.Equal(got[2].End) {
+		t.Fatalf("EventEnd = %v, want End %v", got[2].EventEnd, got[2].End)
+	}
 	if got[1].Canceled || !got[2].Canceled {
 		t.Fatalf("canceled = %v, %v, want false, true", got[1].Canceled, got[2].Canceled)
+	}
+}
+
+func TestIsTeardown(t *testing.T) {
+	for name, want := range map[string]bool{
+		"Teardown": true, "teardown": true, "Tear Down": true, " tear-down ": true, "TEAR_DOWN": true,
+		"Setup": false, "Lord's Supper": false, "Teardown and cleanup": false, "": false,
+	} {
+		if got := IsTeardown(name); got != want {
+			t.Errorf("IsTeardown(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
 

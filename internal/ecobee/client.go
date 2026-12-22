@@ -12,8 +12,14 @@
 //   - at most one token is requested per TokenCooldown, even across restarts,
 //     so a misbehaving server can't make us request one per call.
 //
-// Writes: the only write is UpdateSchedule, and it refuses to run unless the
-// thermostat ID was allowed with AllowWrites.
+// Errors follow ecobee's best practices: network errors, 429 and 5xx are
+// retried here with exponential backoff; other responses are returned as an
+// *APIError (see Retryable for whether a later retry could help).
+//
+// Writes: UpdateSchedule and SetAccessControl, which refuse to run unless the
+// thermostat ID was allowed with AllowWrites. Writes to one thermostat are kept
+// WriteInterval apart: ecobee answers 200 to writes sent back to back, but some
+// of them are lost.
 package ecobee
 
 import (
@@ -44,6 +50,13 @@ const (
 	// TokenCooldown is the least time between token requests. ecobee calls
 	// more than one per minute improper use.
 	TokenCooldown = 10 * time.Minute
+	// WriteInterval is the default least time between the end of one write to
+	// a thermostat and the start of the next to the same one. ecobee doesn't
+	// document a figure; this one is ours.
+	WriteInterval = 5 * time.Second
+	// PollInterval is the least time ecobee asks for between polls of
+	// thermostat state (docs/api-best-practices).
+	PollInterval = 5 * time.Minute
 )
 
 // ErrTokenCooldown is returned instead of requesting a token sooner than
@@ -64,7 +77,10 @@ type Client struct {
 	token     string
 	fetchedAt time.Time // when the token was requested (from the file too)
 	writable  map[string]bool
-	now       func() time.Time
+	lastWrite map[string]time.Time // by thermostat ID
+
+	writeInterval time.Duration
+	now           func() time.Time
 }
 
 // Option configures a Client.
@@ -79,16 +95,21 @@ func WithTokenFile(path string) Option { return func(c *Client) { c.tokenFile = 
 // WithLogger sets the logger.
 func WithLogger(l *slog.Logger) Option { return func(c *Client) { c.logger = l } }
 
+// WithWriteInterval replaces WriteInterval (used by tests).
+func WithWriteInterval(d time.Duration) Option { return func(c *Client) { c.writeInterval = d } }
+
 // NewClient returns a client using OAuth client credentials.
 func NewClient(clientID, clientSecret string, opts ...Option) *Client {
 	c := &Client{
-		base:         DefaultBaseURL,
-		clientID:     clientID,
-		clientSecret: clientSecret,
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
-		logger:       slog.Default(),
-		writable:     map[string]bool{},
-		now:          time.Now,
+		base:          DefaultBaseURL,
+		clientID:      clientID,
+		clientSecret:  clientSecret,
+		httpClient:    &http.Client{Timeout: 30 * time.Second},
+		logger:        slog.Default(),
+		writable:      map[string]bool{},
+		lastWrite:     map[string]time.Time{},
+		writeInterval: WriteInterval,
+		now:           time.Now,
 	}
 	for _, o := range opts {
 		o(c)
@@ -96,7 +117,8 @@ func NewClient(clientID, clientSecret string, opts ...Option) *Client {
 	return c
 }
 
-// AllowWrites permits UpdateSchedule on these thermostat IDs.
+// AllowWrites permits UpdateSchedule and SetAccessControl on these
+// thermostat IDs.
 func (c *Client) AllowWrites(ids ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -114,6 +136,30 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("ecobee: %s %s returned %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+// Retryable reports whether retrying err later could succeed: network
+// errors, 429 and 5xx responses (already retried briefly by the client), and
+// a token request held back by the cooldown. Other responses (400, 401
+// without expiry, 403, 404, 422), refused writes and canceled contexts would
+// only repeat.
+func Retryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrNotWritable) {
+		return false
+	}
+	if errors.Is(err, ErrTokenCooldown) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
+	}
+	var syntax *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &typeErr) {
+		return false
+	}
+	return true // network errors, timeouts
 }
 
 // ---- token handling ----
@@ -250,6 +296,11 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 	}
 	if err := json.Unmarshal(resp, &env); err != nil {
 		return fmt.Errorf("ecobee: decoding %s: %w", path, err)
+	}
+	if len(env.Data) == 0 && env.Status == "" {
+		// Some endpoints are documented as answering without the
+		// {"status", "data"} envelope.
+		env.Data = resp
 	}
 	if err := json.Unmarshal(env.Data, out); err != nil {
 		return fmt.Errorf("ecobee: decoding %s data: %w", path, err)
@@ -409,13 +460,91 @@ type ScheduleUpdate struct {
 // with AllowWrites.
 var ErrNotWritable = errors.New("ecobee: writes to this thermostat are not enabled")
 
-// UpdateSchedule changes part of the weekly schedule.
-func (c *Client) UpdateSchedule(ctx context.Context, id string, u ScheduleUpdate) error {
+// write PATCHes part of a thermostat, if that is allowed, waiting first until
+// the write interval has passed since the last write to it.
+func (c *Client) write(ctx context.Context, id, part string, in any) error {
 	c.mu.Lock()
-	ok := c.writable[id]
+	ok, last := c.writable[id], c.lastWrite[id]
 	c.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrNotWritable, id)
 	}
-	return c.call(ctx, http.MethodPatch, "/thermostats/"+url.PathEscape(id)+"/schedule", u, nil)
+	if !last.IsZero() {
+		if wait := c.writeInterval - c.now().Sub(last); wait > 0 {
+			if err := sleep(ctx, wait); err != nil {
+				return err
+			}
+		}
+	}
+	err := c.call(ctx, http.MethodPatch, "/thermostats/"+url.PathEscape(id)+"/"+part, in, nil)
+	c.mu.Lock()
+	c.lastWrite[id] = c.now() // failed ones too: they may have arrived
+	c.mu.Unlock()
+	return err
+}
+
+// UpdateSchedule changes part of the weekly schedule. Success means ecobee
+// accepted the change, not that it stuck: read the schedule later to be sure.
+func (c *Client) UpdateSchedule(ctx context.Context, id string, u ScheduleUpdate) error {
+	return c.write(ctx, id, "schedule", u)
+}
+
+// AccessControl is a thermostat's passcode protection.
+type AccessControl struct {
+	// Enabled is whether any functionality is passcode protected.
+	Enabled bool `json:"enabled"`
+	// Passcode is 4 digits; it must be sent when enabling. It is never
+	// logged (see LogValue).
+	Passcode string `json:"passcode,omitempty"`
+	// Protected says what needs the passcode. ecobee omits it when there is
+	// no passcode, and requires every field when it is sent.
+	Protected *PasscodeProtected `json:"passcodeProtected,omitempty"`
+}
+
+// PasscodeProtected lists the functions that need the passcode.
+type PasscodeProtected struct {
+	Temperature bool `json:"temperature"`
+	SystemMode  bool `json:"systemMode"`
+	Schedule    bool `json:"schedule"`
+	Vacation    bool `json:"vacation"`
+	// Other covers volume, date and time, Wi-Fi, HomeKit, installation and
+	// passcode settings, and resets.
+	Other bool `json:"other"`
+}
+
+// All reports whether every function is protected.
+func (p *PasscodeProtected) All() bool {
+	return p != nil && p.Temperature && p.SystemMode && p.Schedule && p.Vacation && p.Other
+}
+
+// LogValue keeps the passcode out of logs.
+func (a AccessControl) LogValue() slog.Value {
+	attrs := []slog.Attr{slog.Bool("enabled", a.Enabled), slog.Bool("passcode_set", a.Passcode != "")}
+	if a.Protected != nil {
+		attrs = append(attrs, slog.Bool("all_protected", a.Protected.All()))
+	}
+	return slog.GroupValue(attrs...)
+}
+
+// String keeps the passcode out of formatted output.
+func (a AccessControl) String() string {
+	return fmt.Sprintf("{enabled:%v passcode_set:%v all_protected:%v}", a.Enabled, a.Passcode != "", a.Protected.All())
+}
+
+// AccessControl returns the thermostat's passcode protection.
+func (c *Client) AccessControl(ctx context.Context, id string) (AccessControl, error) {
+	var a AccessControl
+	err := c.call(ctx, http.MethodGet, "/thermostats/"+url.PathEscape(id)+"/accessControl", nil, &a)
+	return a, err
+}
+
+// SetAccessControl enables or disables passcode protection. The passcode is
+// masked in any error it returns.
+func (c *Client) SetAccessControl(ctx context.Context, id string, a AccessControl) error {
+	err := c.write(ctx, id, "accessControl", a)
+	var apiErr *APIError
+	if a.Passcode != "" && errors.As(err, &apiErr) {
+		apiErr.Body = strings.ReplaceAll(apiErr.Body, a.Passcode, "****")
+	}
+	return err
 }

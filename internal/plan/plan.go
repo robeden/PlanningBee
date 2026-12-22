@@ -8,8 +8,9 @@
 // Each block gets, in priority order:
 //  1. the event setting, if any part of the block is inside a booking;
 //  2. the warmup setting, if any part is inside a warmup before a booking;
-//  3. the thermostat's sleep setting, if the block starts in the sleep window;
-//  4. Away.
+//  3. the room's weekly default covering the block, if any;
+//  4. the thermostat's sleep setting, if the block starts in the sleep window;
+//  5. Away.
 //
 // A setting that can't be resolved (for example mode_heat/mode_cool with the
 // thermostat off) falls through to the next rule. An optional setting the
@@ -33,8 +34,9 @@ import (
 const (
 	// BlocksPerDay is the number of half-hour blocks in an ecobee day.
 	BlocksPerDay = 48
-	// AutoThreshold picks mode_cool above it and mode_heat at or below it,
-	// when the thermostat is in auto mode. Degrees Fahrenheit.
+	// AutoThreshold is an inside temperature, in degrees Fahrenheit. When the
+	// thermostat is in auto mode and the outside temperature isn't known,
+	// mode_cool is used above it and mode_heat at or below it.
 	AutoThreshold = 68.0
 	// All-day and middle days of multi-day bookings are active these hours.
 	AllDayStart = 8 * 60
@@ -80,10 +82,31 @@ type Input struct {
 	Sleep      string // sleep comfort setting, "" for none
 	SleepStart int    // minutes after midnight
 	SleepEnd   int
-	Bookings   []Booking // bookings of this room
+	Bookings   []Booking             // bookings of this room
+	Defaults   []rooms.WeeklyDefault // weekly defaults of this room
 	// Has reports whether the thermostat has a comfort setting, by name.
 	// Nil means it has them all.
 	Has func(name string) bool
+	// Outdoor gives the outside temperature (degrees F) expected at a time.
+	// In auto mode, mode_cool is used for bookings starting when it is above
+	// Cutoff, and mode_heat otherwise. Nil means it isn't known, and
+	// AutoThreshold is used instead.
+	Outdoor func(time.Time) float64
+	Cutoff  float64
+}
+
+// resolve is Resolve for a booking starting at start, using the outside
+// temperature if it is known. The note, for logs, gives it when it was used.
+func (in Input) resolve(m rooms.Mode, start time.Time) (setting, note string) {
+	if m.Mode != "" || in.Outdoor == nil || !strings.EqualFold(in.Thermostat.HVACMode, "auto") {
+		return Resolve(m, in.Thermostat), ""
+	}
+	temp := in.Outdoor(start)
+	note = fmt.Sprintf(" (outside %.0f°F)", temp)
+	if temp > in.Cutoff {
+		return m.ModeCool, note
+	}
+	return m.ModeHeat, note
 }
 
 // missing reports whether s, resolved from an optional mode, isn't on the
@@ -92,35 +115,47 @@ func (in Input) missing(m rooms.Mode, s string) bool {
 	return m.Optional && s != "" && in.Has != nil && !in.Has(s)
 }
 
-// event returns the event setting for a booking's tags, and a note for the
+// event returns the event setting for a booking's tags and start, and a note for the
 // logs: the tag that chose it, and any optional setting skipped for lack of it
-// on the thermostat ("hvac_quiet: no Quiet").
-func (in Input) event(tags []string) (setting, note string) {
+// on the thermostat ("hvac_quiet: no Quiet"). outside is resolve's note.
+func (in Input) event(tags []string, start time.Time) (setting, note, outside string) {
 	tagMode, tag := in.Room.EventMode(tags)
 	roomMode, _ := in.Room.EventMode(nil)
 	var skipped []string
 	for _, m := range []rooms.Mode{tagMode, roomMode, rooms.DefaultEvent} {
-		setting = Resolve(m, in.Thermostat)
+		setting, outside = in.resolve(m, start)
 		if !in.missing(m, setting) {
 			break
 		}
 		skipped = append(skipped, "no "+setting)
 	}
 	note = strings.Join(append([]string{tag}, skipped...), ": ")
-	return setting, strings.TrimPrefix(note, ": ")
+	return setting, strings.TrimPrefix(note, ": "), outside
 }
 
-// warmup returns the warmup for a booking's tags and its setting, or nil.
-func (in Input) warmup(tags []string) (*rooms.Warmup, string) {
+// warmup returns the warmup for a booking's tags and start, its setting and
+// resolve's note, or nil.
+func (in Input) warmup(tags []string, start time.Time) (*rooms.Warmup, string, string) {
 	for _, w := range []*rooms.Warmup{in.Room.WarmupFor(tags), in.Room.Warmup} {
 		if w == nil {
-			return nil, ""
+			return nil, "", ""
 		}
-		if s := Resolve(w.Mode, in.Thermostat); !in.missing(w.Mode, s) {
-			return w, s
+		if s, outside := in.resolve(w.Mode, start); !in.missing(w.Mode, s) {
+			return w, s, outside
 		}
 	}
-	return nil, ""
+	return nil, "", ""
+}
+
+// weeklyDefault returns the setting of the weekly default covering the block
+// starting at start. Defaults are on the half hour, so they cover whole blocks.
+func (in Input) weeklyDefault(start time.Time) (string, bool) {
+	for _, d := range in.Defaults {
+		if s, e, ok := d.On(start); ok && !start.Before(s) && start.Before(e) {
+			return d.Setting, true
+		}
+	}
+	return "", false
 }
 
 type interval struct {
@@ -134,19 +169,19 @@ func Build(in Input) Week {
 	loc := in.Now.Location()
 	var events, warmups []interval
 	for _, b := range in.Bookings {
-		evSetting, note := in.event(b.Tags)
-		reason := b.Event
-		if note != "" {
-			reason += " [" + note + "]"
-		}
-		w, wuSetting := in.warmup(b.Tags)
 		for _, iv := range activeIntervals(b, loc) {
+			evSetting, note, evOutside := in.event(b.Tags, iv.start)
+			reason := b.Event
+			if note != "" {
+				reason += " [" + note + "]"
+			}
+			w, wuSetting, wuOutside := in.warmup(b.Tags, iv.start)
 			if evSetting != "" {
-				events = append(events, interval{iv.start, iv.end, evSetting, reason})
+				events = append(events, interval{iv.start, iv.end, evSetting, reason + evOutside})
 			}
 			if w != nil && wuSetting != "" {
 				ws := iv.start.Add(-time.Duration(w.Minutes) * time.Minute)
-				warmups = append(warmups, interval{ws, iv.start, wuSetting, "warmup: " + reason})
+				warmups = append(warmups, interval{ws, iv.start, wuSetting, "warmup: " + reason + wuOutside})
 			}
 		}
 	}
@@ -170,6 +205,8 @@ func Build(in Input) Week {
 			blk.Setting, blk.Reason = iv.setting, iv.reason
 		} else if iv, ok := overlapping(warmups, start, end); ok {
 			blk.Setting, blk.Reason = iv.setting, iv.reason
+		} else if s, ok := in.weeklyDefault(start); ok {
+			blk.Setting, blk.Reason = s, "weekly default"
 		} else if in.Sleep != "" && inWindow(slot*30, in.SleepStart, in.SleepEnd) {
 			blk.Setting, blk.Reason = in.Sleep, "sleep"
 		}
@@ -198,6 +235,20 @@ func forEachBlock(now time.Time, fn func(day time.Weekday, slot int, start, end 
 			fn(start.Weekday(), slot, start, end)
 		}
 	}
+}
+
+// Span is a stretch of time [Start, End).
+type Span struct{ Start, End time.Time }
+
+// Active returns the times a booking has the room in use, as the plan
+// counts them (see activeIntervals), in loc.
+func Active(b Booking, loc *time.Location) []Span {
+	ivs := activeIntervals(b, loc)
+	out := make([]Span, len(ivs))
+	for i, iv := range ivs {
+		out[i] = Span{iv.start, iv.end}
+	}
+	return out
 }
 
 // activeIntervals expands a booking into the times the room is in use:

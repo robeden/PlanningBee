@@ -42,8 +42,8 @@ type Reporter struct {
 
 // Report records a sync outcome. changes summarises the schedule changes
 // written, and wouldChange those dry-run thermostats would have made (""
-// for none); they are used only for verbose messages. Report never fails;
-// problems are logged.
+// for none), one indented change per line; they are used only for verbose
+// messages. Report never fails; problems are logged.
 func (r *Reporter) Report(ctx context.Context, syncErr error, changes, wouldChange string) {
 	r.ping(ctx, syncErr)
 	r.alert(ctx, syncErr)
@@ -118,6 +118,19 @@ func (r *Reporter) alert(ctx context.Context, syncErr error) {
 	}
 }
 
+// Alert sends one Pushover message at normal priority, if Pushover is set
+// up. Failures are logged; the caller decides whether to repeat it.
+func (r *Reporter) Alert(ctx context.Context, title, msg string) error {
+	if r.PushoverToken == "" || r.PushoverUser == "" {
+		return nil
+	}
+	err := r.push(ctx, title, msg, 0)
+	if err != nil {
+		r.logger().Warn("pushover alert failed", "title", title, "err", err)
+	}
+	return err
+}
+
 // Pushover priorities for verbose messages: -2 is delivered without any
 // notification, -1 quietly.
 const (
@@ -134,11 +147,11 @@ func (r *Reporter) verbose(ctx context.Context, changes, wouldChange string) {
 	msg, priority := "Sync complete, no changes", priorityNoChanges
 	switch {
 	case changes != "" && wouldChange != "":
-		msg, priority = "Sync complete, with changes: "+changes+"; dry run would have changed: "+wouldChange, priorityChanges
+		msg, priority = "Sync complete, with changes:\n"+changes+"\nDry run would have changed:\n"+wouldChange, priorityChanges
 	case changes != "":
-		msg, priority = "Sync complete, with changes: "+changes, priorityChanges
+		msg, priority = "Sync complete, with changes:\n"+changes, priorityChanges
 	case wouldChange != "":
-		msg, priority = "Dry run sync complete, would have changed: "+wouldChange, priorityChanges
+		msg, priority = "Dry run sync complete, would have changed:\n"+wouldChange, priorityChanges
 	}
 	if err := r.push(ctx, "PlanningBee", msg, priority); err != nil {
 		r.logger().Warn("pushover message failed", "err", err)

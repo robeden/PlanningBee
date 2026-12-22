@@ -45,8 +45,12 @@ type Booking struct {
 	// Start and End span the booking and all of the instance's event times
 	// (which include any setup and teardown).
 	Start, End time.Time
-	AllDay     bool
-	Tags       []string
+	// EventEnd is End without teardown: when the instance has a teardown
+	// time (see IsTeardown), the latest end of its other event times;
+	// otherwise End.
+	EventEnd time.Time
+	AllDay   bool
+	Tags     []string
 	// Canceled is set when the event instance has been canceled. Approval
 	// status is deliberately not read: every booking on the calendar counts.
 	Canceled bool
@@ -94,9 +98,29 @@ func (c *Client) Bookings(ctx context.Context, roomID string, from, to time.Time
 				b.End = t.end
 			}
 		}
+		b.EventEnd = b.End
+		if inst.hasTeardown {
+			// Up to the end of the other times; with only teardown, the
+			// event has no time of its own.
+			b.EventEnd = inst.eventEnd
+			if b.EventEnd.After(b.End) {
+				b.EventEnd = b.End
+			}
+			if b.EventEnd.Before(b.Start) {
+				b.EventEnd = b.Start
+			}
+		}
 		out = append(out, b)
 	}
 	return out, nil
+}
+
+// IsTeardown reports whether an event time is teardown, by its name:
+// "Teardown" or "Tear down" (any case, "-" or "_" allowed), as Planning
+// Center names the teardown time it adds to an event's schedule.
+func IsTeardown(name string) bool {
+	n := strings.NewReplacer(" ", "", "-", "", "_", "").Replace(strings.ToLower(strings.TrimSpace(name)))
+	return n == "teardown"
 }
 
 type span struct{ start, end time.Time }
@@ -107,6 +131,10 @@ type instance struct {
 	canceled bool
 	tags     []string
 	times    []span
+	// eventEnd is the latest end of the event times that aren't teardown,
+	// and hasTeardown whether there is a teardown time.
+	eventEnd    time.Time
+	hasTeardown bool
 }
 
 // instance fetches an event instance with its event, times and tags.
@@ -148,11 +176,17 @@ func (c *Client) instance(ctx context.Context, id string) (*instance, error) {
 			}
 		case "EventTime":
 			var t struct {
+				Name     string    `json:"name"`
 				StartsAt time.Time `json:"starts_at"`
 				EndsAt   time.Time `json:"ends_at"`
 			}
 			if json.Unmarshal(r.Attributes, &t) == nil && !t.StartsAt.IsZero() && t.EndsAt.After(t.StartsAt) {
 				inst.times = append(inst.times, span{t.StartsAt, t.EndsAt})
+				if IsTeardown(t.Name) {
+					inst.hasTeardown = true
+				} else if t.EndsAt.After(inst.eventEnd) {
+					inst.eventEnd = t.EndsAt
+				}
 			}
 		case "Tag":
 			var t struct {

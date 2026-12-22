@@ -28,6 +28,10 @@ type fakeThermostats struct {
 	schedules map[string]ecobee.Schedule
 	settings  []ecobee.ComfortSetting
 	updates   []string
+
+	mode         string // "" means heat
+	weatherErr   error
+	weatherCalls int
 }
 
 func (f *fakeThermostats) Thermostats(context.Context) ([]ecobee.Thermostat, error) {
@@ -35,6 +39,9 @@ func (f *fakeThermostats) Thermostats(context.Context) ([]ecobee.Thermostat, err
 }
 
 func (f *fakeThermostats) Status(context.Context, string) (ecobee.Status, error) {
+	if f.mode != "" {
+		return ecobee.Status{HVACMode: f.mode, Temperature: 75}, nil
+	}
 	return ecobee.Status{HVACMode: "heat", Temperature: 65}, nil
 }
 
@@ -44,6 +51,11 @@ func (f *fakeThermostats) ComfortSettings(context.Context, string) ([]ecobee.Com
 
 func (f *fakeThermostats) Schedule(_ context.Context, id string) (ecobee.Schedule, error) {
 	return f.schedules[id], nil
+}
+
+func (f *fakeThermostats) Weather(context.Context, string, *time.Location) (ecobee.Forecast, error) {
+	f.weatherCalls++
+	return ecobee.Forecast{}, f.weatherErr // the zero Forecast is always 0°F
 }
 
 func (f *fakeThermostats) UpdateSchedule(_ context.Context, id string, u ecobee.ScheduleUpdate) error {
@@ -176,8 +188,8 @@ func TestEventInProgressIsNotChanged(t *testing.T) {
 	if fmt.Sprint(therm.updates) != fmt.Sprint(want) || res.Changes != 1 {
 		t.Fatalf("res = %+v, updates = %q, want %q", res, therm.updates, want)
 	}
-	if got := Summarize(res.Applied); got != "Su 15-15:30" || len(res.WouldApply) != 0 {
-		t.Fatalf("Summarize(Applied) = %q", got)
+	if got := SummarizeLines(res.Applied); got != "  Su 15-15:30 - Away (Sanctuary)" || len(res.WouldApply) != 0 {
+		t.Fatalf("SummarizeLines(Applied) = %q", got)
 	}
 }
 
@@ -191,31 +203,83 @@ func TestDryRunAppliesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Changes == 0 || len(res.Applied) != 0 || Summarize(res.WouldApply) != "Su 15-15:30" {
+	if res.Changes == 0 || len(res.Applied) != 0 || SummarizeLines(res.WouldApply) != "  Su 15-15:30 - Away (Sanctuary)" {
 		t.Fatalf("res = %+v", res)
 	}
 }
 
-func TestSummarize(t *testing.T) {
+func TestSummarizeLines(t *testing.T) {
 	loc, _ := time.LoadLocation("America/Chicago")
-	mon := time.Date(2026, 12, 21, 8, 0, 0, 0, loc)
-	tue := mon.AddDate(0, 0, 1)
-	nextMon := mon.AddDate(0, 0, 7)
+	sat := time.Date(2026, 12, 19, 8, 0, 0, 0, loc)
+	sun := sat.AddDate(0, 0, 1)
 	spans := []Span{
-		{Date: tue, First: 14, Last: 16}, // 7-8
-		{Date: mon, First: 2, Last: 4},   // 1-2
-		{Date: tue, First: 6, Last: 10},  // 3-5
-		{Date: tue, First: 8, Last: 9},   // inside 3-5 (another thermostat)
-		{Date: nextMon, First: 27, Last: 48},
+		{Date: sun, First: 18, Last: 20, Setting: "Home", Room: "Gym"},
+		{Date: sat, First: 45, Last: 48, Setting: "Home", Room: "Gym"},
+		{Date: sat, First: 46, Last: 48, Setting: "Home", Room: "Gym"}, // same change on another thermostat
+		{Date: sat, First: 46, Last: 48, Setting: "Home", Room: "Chapel"},
+		{Date: sat, First: 20, Last: 22, Setting: "Away", Room: "Gym"},
+		{Date: sat, First: 22, Last: 24, Setting: "Away", Room: "Gym"}, // touches the one above
+		{Date: sat, First: 21, Last: 23, Setting: "Sleep", Room: "Gym"},
 	}
-	if got, want := Summarize(spans), "Mo 1-2, Tu 3-5,7-8, Mo 13:30-24"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	want := "  Sa 10-12 - Away (Gym)\n  Sa 10:30-11:30 - Sleep (Gym)\n  Sa 22:30-24 - Home (Gym)\n  Sa 23-24 - Home (Chapel)\n  Su 9-10 - Home (Gym)"
+	if got := SummarizeLines(spans); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
 	}
-	if got := Summarize(nil); got != "" {
-		t.Fatalf("Summarize(nil) = %q", got)
+	if got := SummarizeLines(nil); got != "" {
+		t.Fatalf("SummarizeLines(nil) = %q", got)
 	}
-	// Touching spans join.
-	if got := Summarize([]Span{{Date: mon, First: 2, Last: 4}, {Date: mon, First: 4, Last: 5}}); got != "Mo 1-2:30" {
-		t.Fatalf("got %q", got)
+}
+
+func TestLostWritesAreResentThenReported(t *testing.T) {
+	// The fake accepts writes but never applies them.
+	therm := &fakeThermostats{schedules: map[string]ecobee.Schedule{"1": allAway()}, settings: standardSettings}
+	s := newSyncer(t, therm, true)
+	for i, wantErr := range []bool{false, false, true, true} {
+		res, err := s.Run(context.Background(), saturday())
+		if res.Written != 2 || (err != nil) != wantErr {
+			t.Fatalf("sync %d: written = %d, err = %v", i, res.Written, err)
+		}
+		if wantErr && !strings.Contains(err.Error(), "don't stick") {
+			t.Fatalf("sync %d: err = %v", i, err)
+		}
+	}
+	// Once they stick, all is well, and the count starts over.
+	sun := therm.schedules["1"]["sunday"]
+	sun[16], sun[17], sun[18], sun[19] = "smart3", "smart3", "home", "home"
+	if res, err := s.Run(context.Background(), saturday()); err != nil || res.Written != 0 {
+		t.Fatalf("after sticking: written = %d, err = %v", res.Written, err)
+	}
+	if len(s.sent) != 0 {
+		t.Fatalf("sent = %v", s.sent)
+	}
+}
+
+func TestRecordSentCoversEndOfDay(t *testing.T) {
+	s := &Syncer{}
+	s.recordSent("1", ecobee.ScheduleUpdate{Days: []string{"monday", "tuesday"}, First: "22:30", Last: "23:59", Ref: "sleep"}, 0)
+	b := s.sent["1"].blocks
+	if len(b) != 6 || b[block{"monday", 45}] != "sleep" || b[block{"tuesday", 47}] != "sleep" {
+		t.Fatalf("blocks = %v", b)
+	}
+}
+
+func TestWeatherIsUsedOnlyInAutoModeAndOptional(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		err    error
+		calls  int
+		warmup string
+	}{
+		{"heat", nil, 0, "smart3"},
+		{"auto", nil, 1, "smart3"},                      // 0 outside: heat, though 75 inside
+		{"auto", fmt.Errorf("no weather"), 1, "smart2"}, // falls back to inside
+	} {
+		therm := &fakeThermostats{schedules: map[string]ecobee.Schedule{"1": allAway()}, settings: standardSettings, mode: tc.mode, weatherErr: tc.err}
+		if _, err := newSyncer(t, therm, true).Run(context.Background(), saturday()); err != nil {
+			t.Fatal(err)
+		}
+		if want := "1 [sunday] 08:00-09:00 " + tc.warmup; therm.weatherCalls != tc.calls || therm.updates[0] != want {
+			t.Errorf("%+v: calls = %d, updates = %q", tc, therm.weatherCalls, therm.updates)
+		}
 	}
 }

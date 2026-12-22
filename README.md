@@ -2,65 +2,75 @@
 
 # PlanningBee
 
-Keeps ecobee SmartBuildings thermostat schedules in step with room bookings
-in Planning Center Calendar: warm-up before an event, comfort during it,
-Sleep overnight, and Away the rest of the time.
+Keeps ecobee SmartBuildings thermostat schedules in step with room bookings in
+Planning Center Calendar: warmup before an event, comfort during it, Sleep
+overnight and Away otherwise. Weekly defaults cover regular times that aren't on
+the calendar.
 
-- [Configuration](docs/configuration.md): the rooms file, how blocks are chosen, rollout
-- [`deploy/planningbee.yaml`](deploy/planningbee.yaml): the live rooms file
+See [Configuration](docs/configuration.md) for the rooms file, scheduling rules,
+passcode locking and monitoring.
 
 ## How it works
 
-Every hour on the hour from 08:00 to 20:00 (church time, every day), and once
-at startup during those hours, PlanningBee:
+At startup, and hourly from 08:00 to 20:00 local time, PlanningBee:
 
-1. reads Planning Center room bookings for the next 8 days, including their
-   setup and teardown times and event tags (approval status doesn't matter;
-   canceled events are ignored);
-2. reads each managed thermostat's HVAC mode, temperature, comfort settings
-   and weekly schedule from ecobee;
-3. plans the next 168 hours as 336 half-hour blocks, and
-4. writes the blocks that differ, or, for thermostats not enabled with
-   `--not-dry`, only logs them. Blocks of an event already in progress
-   (setup, event or teardown) are never changed.
+1. reads the next 8 days of room bookings from Planning Center, with setup,
+   teardown and event tags;
+2. reads each managed thermostat's state, comfort settings and schedule from
+   ecobee;
+3. plans the next 168 hours in half-hour blocks;
+4. writes the blocks that differ, leaving events in progress alone. Thermostats
+   not named with `--not-dry` are dry runs: changes are only logged.
 
-Thermostats not listed in the rooms file are never touched. After each sync
-it pings `HEALTHCHECK` (healthchecks.io; `/fail` on errors) and, on errors,
-sends a Pushover alert (once per distinct error, plus a recovery message).
+Five minutes after writing, it [checks that the changes stuck](docs/configuration.md#checking-that-changes-stick).
+Thermostats not in the rooms file are never touched.
 
-## Rolling out
+## Deploy
+
+1. Copy `deploy/planningbee.env.example` to `deploy/planningbee.env` and
+   `deploy/planningbee.yaml.example` to `deploy/planningbee.yaml`, and edit
+   both. Git ignores the copies.
+2. Build and start the container:
 
 ```sh
-./build_and_deploy.sh                          # dry run: log only
+./build_and_deploy.sh                          # dry run
 ./build_and_deploy.sh --not-dry=Gym            # change only the Gym
 ./build_and_deploy.sh --not-dry="Gym,Sanctuary Front North"
 ./build_and_deploy.sh --not-dry=all            # every thermostat in the rooms file
+./build_and_deploy.sh --engine docker my-host  # choose the engine; deploy over SSH
 ```
 
-## Layout
+The default engine is the first working one of Apple container, podman and
+docker. The rooms file is built into the image, so redeploy after changing it.
 
-```
-cmd/planningbee/    main: flags, hourly loop
-deploy/             rooms file, env file template
-internal/config/    environment variables
-internal/rooms/     rooms file: parsing and validation
-internal/pco/       Planning Center Calendar client (read-only)
-internal/ecobee/    ecobee SmartBuildings client (token reuse, write guard)
-internal/plan/      bookings -> desired week (pure, heavily tested)
-internal/syncer/    one sync: read, plan, diff, write or log
-internal/notify/    healthchecks.io pings and Pushover alerts
-```
+## Environment
+
+| Variable | Notes |
+|---|---|
+| `PCO_APP_ID`, `PCO_SECRET` | Planning Center Personal Access Token with Calendar access. Required |
+| `ECOBEE_CLIENT_ID`, `ECOBEE_CLIENT_SECRET` | SmartBuildings API credentials. Required |
+| `PLANNINGBEE_TIMEZONE` | e.g. `America/Chicago`. Required |
+| `PLANNINGBEE_ROOMS` | Rooms file. Default `planningbee.yaml`; image: `/config/planningbee.yaml` |
+| `PLANNINGBEE_TOKEN_FILE` | Keeps the ecobee token across restarts. Image: `/data/ecobee-token.json` |
+| `THERMOSTAT_PASSCODE` | 4 digits, for [passcode locking](docs/configuration.md#passcode-locking) |
+| `HEALTHCHECK` | healthchecks.io ping URL |
+| `PUSHOVER_TOKEN`, `PUSHOVER_USER` | Pushover alerts; set both or neither |
+| `PUSHOVER_VERBOSE` | `true` also sends a message after every successful sync |
+
+The PCO, ecobee, Pushover and passcode values can instead be read from a file
+named in `NAME_FILE`, e.g. `PCO_SECRET_FILE`.
+
+Flags: `--not-dry=<names|all>`, `--once`, `--print-plan`, `--debug`.
 
 ## Develop
 
-Go 1.26. Without a local Go, use the container:
+Go 1.26, or use the container:
 
 ```sh
 docker run --rm -v "$PWD":/src -w /src golang:1.26-alpine go test ./...
 ```
 
-Run one dry-run sync with the credentials in `deploy/planningbee.env`
-(`*.env` is git-ignored), with alerts and health pings turned off:
+One dry-run sync, without alerts or health pings:
 
 ```sh
 docker run --rm -v "$PWD":/src -w /src --env-file deploy/planningbee.env \
@@ -69,33 +79,33 @@ docker run --rm -v "$PWD":/src -w /src --env-file deploy/planningbee.env \
   golang:1.26-alpine go run ./cmd/planningbee --once --print-plan
 ```
 
-| Variable | Notes |
+```
+cmd/planningbee/    flags and sync loop
+deploy/             example rooms and environment files
+internal/config/    environment variables
+internal/rooms/     rooms file
+internal/pco/       Planning Center client (read-only)
+internal/ecobee/    ecobee client: tokens, write guard and spacing, weather
+internal/plan/      bookings -> desired week
+internal/passcode/  passcode locking
+internal/syncer/    one sync: read, plan, diff, write, verify
+internal/notify/    healthchecks.io and Pushover
+```
+
+## ecobee API limits
+
+[ecobee's guidance](https://docs.sb.ecobee.com/docs/api-best-practices), and how
+the client follows it:
+
+| Guidance | Client |
 |---|---|
-| `PCO_APP_ID`, `PCO_SECRET` | Planning Center Personal Access Token (Calendar access) |
-| `ECOBEE_CLIENT_ID`, `ECOBEE_CLIENT_SECRET` | SmartBuildings API credentials |
-| `PLANNINGBEE_TIMEZONE` | e.g. `America/Chicago` |
-| `PLANNINGBEE_ROOMS` | rooms file (YAML); default `planningbee.yaml` (image: `/config/planningbee.yaml`) |
-| `PLANNINGBEE_TOKEN_FILE` | keeps the ecobee token across restarts (image: `/data/ecobee-token.json`) |
-| `HEALTHCHECK` | healthchecks.io ping URL, optional |
-| `PUSHOVER_TOKEN`, `PUSHOVER_USER` | Pushover alerts, optional |
-| `PUSHOVER_VERBOSE` | `true` to also send a message after every successful sync |
+| Wait for each response; 2-3 connections at most | One request at a time |
+| Poll at most every 5 minutes | Hourly syncs; follow-ups wait 5 minutes |
+| Stay within the `x-ratelimit-*` response headers (75/s, 750/min, 15,000/h in December 2026) | Far below them |
+| Back off exponentially when retrying | Network errors, 429 and 5xx only |
+| Request a token only when the old one has expired; at most 120 per 2 hours | Token saved and reused; at most one request per 10 minutes, never retried |
 
-The PCO, ecobee and Pushover values may instead be given as a file path in
-`NAME_FILE` (e.g. `PCO_SECRET_FILE`).
+ecobee accepts back-to-back writes to a thermostat but loses some, and documents
+no safe interval. The client leaves 5 seconds between them (`WriteInterval`).
 
-Flags: `--not-dry=<names|all>`, `--once`, `--print-plan`, `--debug`.
-
-## ecobee API care
-
-ecobee allows 120 tokens per 2 hours, calls more than one a minute improper,
-and may suspend clients that fetch one per call. The client:
-
-- reuses one token for every call and saves it, so restarts reuse it too;
-- requests a new one only when it has none, or after exactly
-  `401 {"exp": "token expired"}`, never proactively;
-- never retries `/token`, and never retries other 401s;
-- requests at most one token per 10 minutes, even across restarts.
-
-Requests are sequential (one connection), syncs are hourly, and the only
-write (`PATCH .../schedule`) is refused in code for any thermostat not named
-with `--not-dry`.
+The client refuses writes to thermostats not named with `--not-dry`.

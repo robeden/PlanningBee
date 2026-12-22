@@ -49,3 +49,24 @@ func TestListFlagSplitsCommas(t *testing.T) {
 		t.Fatalf("got %q", l)
 	}
 }
+
+func TestFollowUpAt(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Chicago")
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 1, h, m, 0, 0, loc) }
+	for _, tc := range []struct {
+		now           time.Time
+		written, done int
+		want          time.Time
+	}{
+		{at(9, 2), 3, 0, at(9, 7)},
+		{at(9, 2), 0, 0, time.Time{}},             // nothing written
+		{at(9, 20), 3, MaxFollowUps, time.Time{}}, // enough
+		{at(9, 50), 3, 0, at(9, 55)},
+		{at(9, 51), 3, 0, time.Time{}}, // 10:00 sync is close enough
+		{at(20, 2), 3, 0, at(20, 7)},   // after the day's last sync
+	} {
+		if got := followUpAt(tc.now, tc.written, tc.done); !got.Equal(tc.want) {
+			t.Errorf("followUpAt(%s, %d, %d) = %v, want %v", tc.now.Format("15:04"), tc.written, tc.done, got, tc.want)
+		}
+	}
+}

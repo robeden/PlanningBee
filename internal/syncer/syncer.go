@@ -31,6 +31,7 @@ type Thermostats interface {
 	Status(ctx context.Context, id string) (ecobee.Status, error)
 	ComfortSettings(ctx context.Context, id string) ([]ecobee.ComfortSetting, error)
 	Schedule(ctx context.Context, id string) (ecobee.Schedule, error)
+	Weather(ctx context.Context, id string, loc *time.Location) (ecobee.Forecast, error)
 	UpdateSchedule(ctx context.Context, id string, u ecobee.ScheduleUpdate) error
 }
 
@@ -46,7 +47,26 @@ type Syncer struct {
 	Live func(name string) bool
 	// PrintPlan logs the whole planned week of each thermostat.
 	PrintPlan bool
+
+	// sent holds the last sync's schedule writes, by thermostat ID, until the
+	// next one checks them.
+	sent map[string]sent
 }
+
+// sent is what a sync wrote to a thermostat's schedule.
+type sent struct {
+	blocks map[block]string // -> comfort setting ref
+	lost   int              // syncs in a row that found writes missing
+}
+
+type block struct {
+	day  string
+	slot int
+}
+
+// lostLimit is how many syncs in a row may find a thermostat's writes missing
+// before it is an error.
+const lostLimit = 2
 
 // Result summarises a sync.
 type Result struct {
@@ -55,22 +75,31 @@ type Result struct {
 	Written     int // ranges written
 	// Applied lists the ranges written to live thermostats, and WouldApply
 	// the ranges dry-run thermostats would have changed, each in date
-	// order. Ranges from different thermostats may overlap; Summarize
+	// order. Ranges from different thermostats may overlap; SummarizeLines
 	// merges them.
 	Applied, WouldApply []Span
+	// ThermostatIDs maps ecobee thermostat names to IDs (empty if they
+	// couldn't be listed).
+	ThermostatIDs map[string]string
+	// Bookings holds the bookings read for each room, canceled ones left
+	// out. Rooms whose bookings couldn't be read are missing.
+	Bookings map[string][]pco.Booking
 }
 
-// Span is a stretch [First, Last) of blocks on one date.
+// Span is a stretch [First, Last) of blocks on one date, in a room's
+// thermostat, to be set to the comfort setting Setting.
 type Span struct {
 	Date        time.Time
 	First, Last int
+	Setting     string
+	Room        string
 }
 
 // Run syncs once. It carries on past a failing room or thermostat and
 // returns all the errors together.
 func (s *Syncer) Run(ctx context.Context, now time.Time) (Result, error) {
 	now = now.In(s.Location)
-	var res Result
+	res := Result{ThermostatIDs: map[string]string{}, Bookings: map[string][]pco.Booking{}}
 	var errs []error
 
 	thermostats, err := s.Thermostats.Thermostats(ctx)
@@ -83,6 +112,7 @@ func (s *Syncer) Run(ctx context.Context, now time.Time) (Result, error) {
 			errs = append(errs, fmt.Errorf("two thermostats are named %q (%s and %s)", t.Name, prev, t.ID))
 		}
 		ids[t.Name] = t.ID
+		res.ThermostatIDs[t.Name] = t.ID
 	}
 
 	pcoRooms, err := s.Calendar.Rooms(ctx)
@@ -114,11 +144,13 @@ func (s *Syncer) Run(ctx context.Context, now time.Time) (Result, error) {
 			continue
 		}
 		var bookings []plan.Booking
+		res.Bookings[roomName] = []pco.Booking{}
 		for _, b := range raw {
 			if b.Canceled {
 				s.Logger.Debug("skipping canceled booking", "room", roomName, "event", b.Event, "start", b.Start)
 				continue
 			}
+			res.Bookings[roomName] = append(res.Bookings[roomName], b)
 			bookings = append(bookings, plan.Booking{
 				Event: b.Event, Start: b.Start, End: b.End, AllDay: b.AllDay, Tags: b.Tags,
 			})
@@ -133,6 +165,7 @@ func (s *Syncer) Run(ctx context.Context, now time.Time) (Result, error) {
 			}
 			in := plan.Input{
 				Now: now, Room: room, RoomName: roomName, Bookings: bookings,
+				Defaults:   s.Rooms.DefaultsFor(roomName),
 				Sleep:      s.Rooms.Thermostats[tName].SleepSetting(),
 				SleepStart: sleepStart, SleepEnd: sleepEnd,
 			}
@@ -199,9 +232,35 @@ func (s *Syncer) syncThermostat(ctx context.Context, name, id string, in plan.In
 
 	in.Thermostat = plan.Thermostat{Name: name, HVACMode: status.HVACMode, Temperature: status.Temperature}
 	in.Has = func(n string) bool { _, ok := refs[strings.ToLower(n)]; return ok }
-	week := plan.Build(in)
 	live := s.Live != nil && s.Live(name)
 	log := s.Logger.With("thermostat", name, "hvac_mode", status.HVACMode, "temperature", status.Temperature, "live", live)
+	// Only auto mode has to choose between heat and cool settings.
+	if strings.EqualFold(status.HVACMode, "auto") && in.Room.SplitsHeatCool() {
+		if fc, err := s.Thermostats.Weather(ctx, id, s.Location); err != nil {
+			log.Warn("no outside temperature; choosing heat or cool settings by inside temperature", "err", err)
+		} else {
+			in.Outdoor, in.Cutoff = fc.At, s.Rooms.Cutoff()
+			log.Info("choosing heat or cool settings by outside temperature", "outside_now", fc.Current(), "cutoff", in.Cutoff)
+		}
+	}
+	week := plan.Build(in)
+	if status.IsConnected {
+		log.Info("thermostat online", "connected", true)
+	} else {
+		log.Warn("thermostat offline: ecobee may not apply changes to it", "connected", false)
+	}
+	lost := s.checkSent(id, current, log)
+	if lost >= lostLimit {
+		// Carry on, to send them again, but report it. The text has no
+		// details that vary, so it alerts once.
+		offline := ""
+		if !status.IsConnected {
+			offline = " (it is offline)"
+		}
+		defer func() {
+			err = errors.Join(err, fmt.Errorf("ecobee accepts schedule changes but they don't stick%s", offline))
+		}()
+	}
 	if s.PrintPlan {
 		for _, line := range Describe(week) {
 			log.Info("plan", "day", line.Day, "blocks", line.Text)
@@ -226,7 +285,7 @@ func (s *Syncer) syncThermostat(ctx context.Context, name, id string, in plan.In
 		log.Info("schedule up to date")
 	}
 	for _, r := range runs {
-		spans = append(spans, Span{Date: r.Date, First: r.First, Last: r.Last})
+		spans = append(spans, Span{Date: r.Date, First: r.First, Last: r.Last, Setting: r.Setting, Room: in.RoomName})
 	}
 	if !live {
 		return len(runs), 0, spans, nil
@@ -236,8 +295,53 @@ func (s *Syncer) syncThermostat(ctx context.Context, name, id string, in plan.In
 			return len(runs), written, nil, err
 		}
 		written++
+		s.recordSent(id, u, lost)
+		log.Info("schedule change sent", "days", strings.Join(u.Days, ","), "from", u.First, "to", u.Last, "setting", displayRefs([]string{u.Ref}, names))
 	}
 	return len(runs), written, spans, nil
+}
+
+// recordSent notes a schedule write for the next sync's checkSent.
+func (s *Syncer) recordSent(id string, u ecobee.ScheduleUpdate, lost int) {
+	if s.sent == nil {
+		s.sent = map[string]sent{}
+	}
+	w, ok := s.sent[id]
+	if !ok {
+		w = sent{blocks: map[block]string{}, lost: lost}
+		s.sent[id] = w
+	}
+	for slot := range plan.BlocksPerDay {
+		// Clock strings of one form sort by time.
+		if c := plan.Clock(slot); c >= u.First && c < u.Last {
+			for _, d := range u.Days {
+				w.blocks[block{d, slot}] = u.Ref
+			}
+		}
+	}
+}
+
+// checkSent compares the thermostat's schedule with what the last sync wrote
+// to it, and forgets the latter. It returns how many syncs in a row, this one
+// included, found writes missing.
+func (s *Syncer) checkSent(id string, current ecobee.Schedule, log *slog.Logger) int {
+	w, ok := s.sent[id]
+	if !ok {
+		return 0
+	}
+	delete(s.sent, id)
+	missing := 0
+	for b, ref := range w.blocks {
+		if day := current[b.day]; b.slot >= len(day) || day[b.slot] != ref {
+			missing++
+		}
+	}
+	if missing == 0 {
+		log.Info("earlier schedule changes confirmed", "blocks", len(w.blocks))
+		return 0
+	}
+	log.Warn("earlier schedule changes didn't stick", "blocks_missing", missing, "blocks_sent", len(w.blocks), "times", w.lost+1)
+	return w.lost + 1
 }
 
 // Run is a stretch of one day's blocks [First, Last) that should change to
@@ -362,50 +466,53 @@ func Describe(week plan.Week) []Line {
 // dayAbbr are two-letter day names, indexed by time.Weekday.
 var dayAbbr = [7]string{"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"}
 
-// Summarize describes spans briefly, e.g. "Mo 13-14, Tu 15-17,19-20:30":
-// one entry per date in date order, with overlapping or touching spans
-// (say, from two thermostats in a room) merged. Times are 24-hour, with
-// minutes only when not on the hour. It returns "" for no spans.
-func Summarize(spans []Span) string {
-	type date struct {
-		y   int
-		m   time.Month
-		d   int
-		day time.Weekday
-	}
-	var order []date
-	byDate := map[date][][2]int{}
-	for _, sp := range spans {
-		y, m, d := sp.Date.Date()
-		k := date{y, m, d, sp.Date.Weekday()}
-		if _, ok := byDate[k]; !ok {
-			order = append(order, k)
+// SummarizeLines describes spans one per line, each indented, with the
+// comfort setting and room, e.g. "  Sa 22:30-24 - Home (Gym)". Lines are in
+// date then time order; overlapping or touching spans with the same setting
+// and room (say, from two thermostats in a room) are merged. It returns ""
+// for no spans.
+func SummarizeLines(spans []Span) string {
+	sorted := slices.Clone(spans)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		if !sameDate(a.Date, b.Date) {
+			return a.Date.Before(b.Date)
 		}
-		byDate[k] = append(byDate[k], [2]int{sp.First, sp.Last})
-	}
-	sort.SliceStable(order, func(i, j int) bool {
-		a, b := order[i], order[j]
-		return time.Date(a.y, a.m, a.d, 0, 0, 0, 0, time.UTC).Before(time.Date(b.y, b.m, b.d, 0, 0, 0, 0, time.UTC))
+		if a.First != b.First {
+			return a.First < b.First
+		}
+		return a.Last < b.Last
 	})
-	var parts []string
-	for _, k := range order {
-		ivs := byDate[k]
-		sort.Slice(ivs, func(i, j int) bool { return ivs[i][0] < ivs[j][0] })
-		var merged [][2]int
-		for _, iv := range ivs {
-			if n := len(merged); n > 0 && iv[0] <= merged[n-1][1] {
-				merged[n-1][1] = max(merged[n-1][1], iv[1])
-				continue
+	var merged []Span
+	for _, sp := range sorted {
+		joined := false
+		for i := range merged {
+			m := &merged[i]
+			if m.Setting == sp.Setting && m.Room == sp.Room && sameDate(m.Date, sp.Date) && sp.First <= m.Last && sp.Last >= m.First {
+				m.First, m.Last = min(m.First, sp.First), max(m.Last, sp.Last)
+				joined = true
+				break
 			}
-			merged = append(merged, iv)
 		}
-		ranges := make([]string, len(merged))
-		for i, iv := range merged {
-			ranges[i] = shortClock(iv[0]) + "-" + shortClock(iv[1])
+		if !joined {
+			merged = append(merged, sp)
 		}
-		parts = append(parts, dayAbbr[k.day]+" "+strings.Join(ranges, ","))
 	}
-	return strings.Join(parts, ", ")
+	sort.SliceStable(merged, func(i, j int) bool {
+		a, b := merged[i], merged[j]
+		if !sameDate(a.Date, b.Date) {
+			return a.Date.Before(b.Date)
+		}
+		if a.First != b.First {
+			return a.First < b.First
+		}
+		return a.Room < b.Room
+	})
+	lines := make([]string, len(merged))
+	for i, m := range merged {
+		lines[i] = fmt.Sprintf("  %s %s-%s - %s (%s)", dayAbbr[m.Date.Weekday()], shortClock(m.First), shortClock(m.Last), m.Setting, m.Room)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // shortClock formats a block boundary as "13" or "13:30"; 48 is "24".

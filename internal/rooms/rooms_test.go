@@ -1,6 +1,8 @@
 package rooms
 
 import (
+	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 )
@@ -9,6 +11,9 @@ func TestExampleFileLoads(t *testing.T) {
 	f, err := Load("../../deploy/planningbee.yaml.example")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if f.PasscodeEnableTag != "hvac_lock" {
+		t.Errorf("passcode_enable_tag = %q", f.PasscodeEnableTag)
 	}
 	if got := f.Thermostats["Gym"].SleepSetting(); got != "Sleep" {
 		t.Errorf("Gym sleep = %q", got)
@@ -78,7 +83,11 @@ func TestValidation(t *testing.T) {
 }
 
 func TestLiveFileLoads(t *testing.T) {
-	if _, err := Load("../../deploy/planningbee.yaml"); err != nil {
+	_, err := Load("../../deploy/planningbee.yaml")
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skip("no deploy/planningbee.yaml")
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 }
@@ -112,5 +121,17 @@ rooms:
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
+	}
+}
+
+func TestHeatCoolCutoff(t *testing.T) {
+	const base = `{"sleep":{"start":"19:00","end":"07:00"},"rooms":{"A":{"thermostats":["x"]}}`
+	for js, want := range map[string]float64{base + `}`: 60, base + `,"heat_cool_cutoff":52.5}`: 52.5, base + `,"heat_cool_cutoff":0}`: 0} {
+		if f, err := Parse([]byte(js)); err != nil || f.Cutoff() != want {
+			t.Errorf("%s: err = %v, want cutoff %g", js, err, want)
+		}
+	}
+	if _, err := Parse([]byte(base + `,"heat_cool_cutoff":600}`)); err == nil {
+		t.Error("cutoff of 600 accepted")
 	}
 }

@@ -1,10 +1,27 @@
 # Example rooms file showing every option. See docs/configuration.md.
 
-# Nightly window (HH:MM on the half hour, may wrap midnight) when managed
-# thermostats use their sleep setting. Quote times so YAML keeps them as text.
+# When thermostats use their sleep setting. Times are quoted, on the half hour.
 sleep:
   start: "19:00"
   end: "07:00"
+
+# Optional: events with this Planning Center tag lock their room's thermostats
+# with THERMOSTAT_PASSCODE, from setup to the event's end.
+passcode_enable_tag: hvac_lock
+
+# Optional: thermostats in auto mode use mode_cool for events that start when
+# it is warmer than this outside (degrees F), otherwise mode_heat. Default 60.
+heat_cool_cutoff: 60
+
+# Optional: regular times that aren't on the calendar. Events and their
+# warmups take priority.
+weekly_defaults:
+  - day: Sunday
+    start: "8:00"
+    end: "13:00"          # same day; "24:00" for midnight
+    setting: Home
+    rooms: [Gym, Sanctuary]
+    passcode_lock: true   # optional: lock throughout, events included
 
 # Optional per-thermostat settings, by ecobee name.
 thermostats:
