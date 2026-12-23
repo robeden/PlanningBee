@@ -1,6 +1,6 @@
 // Package notify reports sync results: healthchecks.io pings after each sync
 // and Pushover messages when syncing fails or recovers (and, if verbose,
-// after every successful sync).
+// after every successful sync that changes something).
 package notify
 
 import (
@@ -28,7 +28,7 @@ type Reporter struct {
 	// PushoverToken and PushoverUser enable Pushover alerts.
 	PushoverToken, PushoverUser string
 	// PushoverVerbose also sends a low-priority Pushover message after each
-	// successful sync, listing what changed.
+	// successful sync with changes (made or dry-run), listing them.
 	PushoverVerbose bool
 	Logger          *slog.Logger
 
@@ -131,29 +131,28 @@ func (r *Reporter) Alert(ctx context.Context, title, msg string) error {
 	return err
 }
 
-// Pushover priorities for verbose messages: -2 is delivered without any
-// notification, -1 quietly.
-const (
-	priorityNoChanges = -2
-	priorityChanges   = -1
-)
+// priorityChanges is the Pushover priority for verbose messages: delivered
+// quietly.
+const priorityChanges = -1
 
-// verbose sends the after-sync message when PushoverVerbose is set. It is
-// not retried.
+// verbose sends the after-sync message when PushoverVerbose is set and there
+// are changes to list. It is not retried.
 func (r *Reporter) verbose(ctx context.Context, changes, wouldChange string) {
 	if !r.PushoverVerbose || r.PushoverToken == "" || r.PushoverUser == "" {
 		return
 	}
-	msg, priority := "Sync complete, no changes", priorityNoChanges
+	var msg string
 	switch {
+	case changes == "" && wouldChange == "":
+		return
 	case changes != "" && wouldChange != "":
-		msg, priority = "Sync complete, with changes:\n"+changes+"\nDry run would have changed:\n"+wouldChange, priorityChanges
+		msg = "Sync complete, with changes:\n" + changes + "\nDry run would have changed:\n" + wouldChange
 	case changes != "":
-		msg, priority = "Sync complete, with changes:\n"+changes, priorityChanges
+		msg = "Sync complete, with changes:\n" + changes
 	case wouldChange != "":
-		msg, priority = "Dry run sync complete, would have changed:\n"+wouldChange, priorityChanges
+		msg = "Dry run sync complete, would have changed:\n" + wouldChange
 	}
-	if err := r.push(ctx, "PlanningBee", msg, priority); err != nil {
+	if err := r.push(ctx, "PlanningBee", msg, priorityChanges); err != nil {
 		r.logger().Warn("pushover message failed", "err", err)
 	}
 }

@@ -96,11 +96,9 @@ func TestVerboseMessages(t *testing.T) {
 	r.Report(ctx, nil, "  Mo 1-2 - Home (Gym)", "  Tu 3-4 - Sleep (Gym)")
 
 	want := []string{
-		"/pushover PlanningBee [-2] Sync complete, no changes",
 		"/pushover PlanningBee [-1] Sync complete, with changes:\n  Mo 1-2 - Home (Gym)\n  Tu 3-5 - Away (Gym)",
 		"/pushover PlanningBee sync failed",
 		"/pushover PlanningBee sync recovered",
-		"/pushover PlanningBee [-2] Sync complete, no changes",
 		"/pushover PlanningBee [-1] Dry run sync complete, would have changed:\n  Mo 13-14 - Home (Gym)\n  Tu 15-17 - Away (Gym)",
 		"/pushover PlanningBee [-1] Sync complete, with changes:\n  Mo 1-2 - Home (Gym)\nDry run would have changed:\n  Tu 3-4 - Sleep (Gym)",
 	}

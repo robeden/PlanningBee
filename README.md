@@ -55,7 +55,7 @@ docker. The rooms file is built into the image, so redeploy after changing it.
 | `THERMOSTAT_PASSCODE` | 4 digits, for [passcode locking](docs/configuration.md#passcode-locking) |
 | `HEALTHCHECK` | healthchecks.io ping URL |
 | `PUSHOVER_TOKEN`, `PUSHOVER_USER` | Pushover alerts; set both or neither |
-| `PUSHOVER_VERBOSE` | `true` also sends a message after every successful sync |
+| `PUSHOVER_VERBOSE` | `true` also sends a message after every successful sync with changes |
 
 The PCO, ecobee, Pushover and passcode values can instead be read from a file
 named in `NAME_FILE`, e.g. `PCO_SECRET_FILE`.

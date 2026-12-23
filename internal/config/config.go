@@ -40,7 +40,7 @@ type Config struct {
 //	PUSHOVER_TOKEN, PUSHOVER_USER       Pushover app token and user key (optional;
 //	                                    may also be given as NAME_FILE)
 //	PUSHOVER_VERBOSE                    "true" to also send a message after
-//	                                    every successful sync
+//	                                    every successful sync with changes
 //	THERMOSTAT_PASSCODE                 4 digits; locks thermostats during
 //	                                    events with the rooms file's
 //	                                    passcode_enable_tag and weekly

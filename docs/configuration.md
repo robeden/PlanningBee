@@ -157,7 +157,7 @@ fixed.
   minutes' grace.
 - **Pushover**: one alert when a sync error starts or changes, and one on
   recovery.
-- **`PUSHOVER_VERBOSE=true`**: also a message after each successful sync, listing
-  changes by day, time, setting and room, e.g. `Su 8-13 - Home (Gym)`. Dry-run
-  changes are listed separately. Messages with changes are quiet; those without
-  don't notify.
+- **`PUSHOVER_VERBOSE=true`**: also a quiet message after each successful sync
+  with changes, listing them by day, time, setting and room, e.g.
+  `Su 8-13 - Home (Gym)`. Dry-run changes are listed separately. Syncs without
+  changes send nothing.
