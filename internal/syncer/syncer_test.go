@@ -193,6 +193,24 @@ func TestEventInProgressIsNotChanged(t *testing.T) {
 	}
 }
 
+func TestEarlierTodayIsNotChanged(t *testing.T) {
+	s := allAway()
+	s["saturday"][16] = "home" // 08:00 today: passed, so left alone
+	s["saturday"][19] = "home" // 09:30, up to the current block
+	s["saturday"][20] = "home" // 10:00: the current block
+	s["friday"][47] = "home"   // the last block planned
+	therm := &fakeThermostats{schedules: map[string]ecobee.Schedule{"1": s}, settings: standardSettings}
+	syncer := newSyncer(t, therm, true)
+	syncer.Calendar = &fakeCalendar{}
+	if _, err := syncer.Run(context.Background(), saturday()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"1 [saturday] 10:00-10:30 away", "1 [friday] 23:30-23:59 away"}
+	if fmt.Sprint(therm.updates) != fmt.Sprint(want) {
+		t.Fatalf("updates = %q, want %q", therm.updates, want)
+	}
+}
+
 func TestDryRunAppliesNothing(t *testing.T) {
 	therm := &fakeThermostats{schedules: map[string]ecobee.Schedule{"1": allAway()}, settings: standardSettings}
 	s := allAway()

@@ -171,23 +171,43 @@ func TestMultiDayTimedEvent(t *testing.T) {
 	expect(t, w, time.Sunday, "11:30", "Home", "Away")
 }
 
-func TestEarlierTodayStandsForNextWeek(t *testing.T) {
+func TestCoversTodayAndNextSixDays(t *testing.T) {
 	w := Build(input(now, sanctuary, "heat", 65,
-		// Today (Saturday) at 08:00 has passed and must not appear...
+		// Today (Saturday) at 08:00 has passed...
 		Booking{Event: "Past", Start: at(2026, 11, 28, 8, 0), End: at(2026, 11, 28, 9, 0)},
-		// ...but next Saturday at 08:00 does, in today's early blocks.
+		// ...and next Saturday isn't planned until tomorrow.
 		Booking{Event: "Next week", Start: at(2026, 12, 5, 8, 0), End: at(2026, 12, 5, 9, 0)},
-		// And later today too.
+		// Later today and all of Friday, the last day, are.
+		Booking{Event: "Last day", Start: at(2026, 12, 4, 22, 0), End: at(2026, 12, 5, 0, 0)},
 		Booking{Event: "Today", Start: at(2026, 11, 28, 14, 0), End: at(2026, 11, 28, 15, 0)}))
-	expect(t, w, time.Saturday, "07:00", "Heat Pre", "Heat Pre", "Home", "Home", "Away")
-	if d := w[time.Saturday][16].Start; !d.Equal(at(2026, 12, 5, 8, 0)) {
-		t.Errorf("08:00 block stands for %v", d)
+	for day := range w {
+		for slot, b := range w[day] {
+			want := time.Weekday(day) != time.Saturday || slot >= 20
+			if b.Planned() != want {
+				t.Errorf("%s %s: Planned = %v, want %v", time.Weekday(day), Clock(slot), b.Planned(), want)
+			}
+		}
+	}
+	expect(t, w, time.Friday, "21:00", "Heat Pre", "Heat Pre", "Home", "Home", "Home", "Home")
+	if d := w[time.Friday][47].Start; !d.Equal(at(2026, 12, 4, 23, 30)) {
+		t.Errorf("Friday 23:30 block stands for %v", d)
 	}
 	expect(t, w, time.Saturday, "13:00", "Heat Pre", "Heat Pre", "Home", "Home", "Away")
 	// The current block (10:00) is today's.
 	if d := w[time.Saturday][20].Start; !d.Equal(at(2026, 11, 28, 10, 0)) {
 		t.Errorf("10:00 block stands for %v", d)
 	}
+
+	// The next day, all of Saturday is planned for next week.
+	w = Build(input(at(2026, 11, 29, 0, 0), sanctuary, "heat", 65,
+		Booking{Event: "Next week", Start: at(2026, 12, 5, 8, 0), End: at(2026, 12, 5, 9, 0)}))
+	expect(t, w, time.Saturday, "07:00", "Heat Pre", "Heat Pre", "Home", "Home", "Away")
+}
+
+func TestWarmupOnLastDayForBookingAfterIt(t *testing.T) {
+	w := Build(input(now, sanctuary, "heat", 65,
+		Booking{Event: "E", Start: at(2026, 12, 5, 0, 30), End: at(2026, 12, 5, 2, 0)}))
+	expect(t, w, time.Friday, "23:00", "Sleep", "Heat Pre")
 }
 
 func TestNoSleepSetting(t *testing.T) {
@@ -300,12 +320,13 @@ func TestWeeklyDefaultGivesWayToEventsAndWarmups(t *testing.T) {
 func TestWeeklyDefaultOverridesSleepAndIsNotKept(t *testing.T) {
 	in := input(now, sanctuary, "heat", 65) // Saturday 10:10
 	in.Defaults = []rooms.WeeklyDefault{
+		{Day: "Sunday", Start: "06:00", End: "07:00", Setting: "Home"},
 		{Day: "Saturday", Start: "06:00", End: "11:00", Setting: "Home"},
 		{Day: "Saturday", Start: "20:00", End: "24:00", Setting: "Home"},
 	}
 	w := Build(in)
-	expect(t, w, time.Saturday, "05:30", "Sleep", "Home", "Home", "Home")
-	expect(t, w, time.Saturday, "10:30", "Home", "Away")
+	expect(t, w, time.Sunday, "05:30", "Sleep", "Home", "Home", "Away")
+	expect(t, w, time.Saturday, "10:00", "Home", "Home", "Away")
 	expect(t, w, time.Saturday, "19:30", "Sleep", "Home")
 	expect(t, w, time.Saturday, "23:30", "Home")
 	expect(t, w, time.Sunday, "00:00", "Sleep")

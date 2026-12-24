@@ -126,8 +126,9 @@ func (s *Syncer) Run(ctx context.Context, now time.Time) (Result, error) {
 
 	sleepStart, _ := rooms.ParseClock(s.Rooms.Sleep.Start)
 	sleepEnd, _ := rooms.ParseClock(s.Rooms.Sleep.End)
-	// Bookings that end after the current block starts, through 8 days out
-	// (7 days of schedule plus up to a day of warmup).
+	// Bookings that end after the current block starts, through 8 days out:
+	// the plan runs to the end of the sixth day from now, and a booking after
+	// that may have its warmup before it.
 	from := now.Truncate(30 * time.Minute)
 	to := now.AddDate(0, 0, 8)
 
@@ -357,7 +358,8 @@ type Run struct {
 
 // Diff compares the plan with the current schedule. refs maps lowercase
 // comfort setting names to refs.
-// Blocks of an event in progress (plan.Block.Keep) are never changed.
+// Blocks of an event in progress (plan.Block.Keep), and those the plan doesn't
+// cover, are never changed.
 func Diff(week plan.Week, current ecobee.Schedule, refs map[string]string) ([]Run, error) {
 	return diff(week, current, refs, false)
 }
@@ -378,10 +380,8 @@ func diff(week plan.Week, current ecobee.Schedule, refs map[string]string, keep 
 				blk = week[day][slot]
 				want = refs[strings.ToLower(blk.Setting)]
 			}
-			differs := slot < plan.BlocksPerDay && blk.Keep == keep && want != cur[slot]
-			// A day's blocks stand for two dates (later today, and earlier
-			// next week), so runs also break where the date changes.
-			if open != nil && (!differs || blk.Setting != open.Setting || !sameDate(blk.Start, open.Date)) {
+			differs := blk.Planned() && blk.Keep == keep && want != cur[slot]
+			if open != nil && (!differs || blk.Setting != open.Setting) {
 				open.Last = slot
 				runs = append(runs, *open)
 				open = nil
@@ -437,7 +437,7 @@ type Line struct {
 }
 
 // Describe summarises a planned week as "HH:MM-HH:MM Setting" stretches,
-// starting with today.
+// leaving out blocks it doesn't cover.
 func Describe(week plan.Week) []Line {
 	var out []Line
 	for day := time.Sunday; day <= time.Saturday; day++ {
@@ -454,7 +454,9 @@ func Describe(week plan.Week) []Line {
 				if b.Reason != "away" && b.Reason != "sleep" {
 					p += " (" + b.Reason + ")"
 				}
-				parts = append(parts, p)
+				if b.Planned() {
+					parts = append(parts, p)
+				}
 				start = slot
 			}
 		}

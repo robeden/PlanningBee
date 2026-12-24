@@ -1,9 +1,10 @@
 // Package plan works out what a thermostat's weekly schedule should be.
 //
 // An ecobee schedule is 7 days of 48 half-hour blocks, each naming a comfort
-// setting, and it repeats every week. The plan covers the next 168 hours from
-// now: blocks later today stand for today, and blocks earlier today stand for
-// the same weekday next week (today's have already passed).
+// setting, and it repeats every week. The plan covers whole days: today and the
+// next six, so on a Thursday it runs through Wednesday. Blocks earlier today
+// have passed and are left unplanned (see Block.Planned); that weekday is
+// planned for next week from tomorrow on.
 //
 // Each block gets, in priority order:
 //  1. the event setting, if any part of the block is inside a booking;
@@ -69,6 +70,10 @@ type Block struct {
 	// thermostat's current schedule for it must not be changed.
 	Keep bool
 }
+
+// Planned reports whether the plan covers the block. It doesn't cover those
+// that passed earlier today, whose current schedule must not be changed.
+func (b Block) Planned() bool { return b.Setting != "" }
 
 // Week is a plan indexed by weekday (time.Sunday = 0) and block (0 = 00:00).
 type Week [7][BlocksPerDay]Block
@@ -218,16 +223,16 @@ func Build(in Input) Week {
 	return week
 }
 
-// forEachBlock calls fn for each of the 336 blocks in the 168 hours starting
-// at the block containing now. Times are built from wall-clock dates, so
+// forEachBlock calls fn for each block from the one containing now through the
+// end of the sixth day after today. Times are built from wall-clock dates, so
 // daylight saving changes don't shift blocks.
 func forEachBlock(now time.Time, fn func(day time.Weekday, slot int, start, end time.Time)) {
 	loc := now.Location()
 	y, m, d := now.Date()
 	cur := (now.Hour()*60 + now.Minute()) / 30
-	for off := 0; off <= 7; off++ {
+	for off := 0; off < 7; off++ {
 		for slot := range BlocksPerDay {
-			if (off == 0 && slot < cur) || (off == 7 && slot >= cur) {
+			if off == 0 && slot < cur {
 				continue
 			}
 			start := time.Date(y, m, d+off, 0, slot*30, 0, 0, loc)

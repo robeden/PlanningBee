@@ -18,7 +18,8 @@ At startup, and hourly from 08:00 to 20:00 local time, PlanningBee:
    teardown and event tags;
 2. reads each managed thermostat's state, comfort settings and schedule from
    ecobee;
-3. plans the next 168 hours in half-hour blocks;
+3. plans today and the next six days in half-hour blocks (on a Thursday,
+   through Wednesday);
 4. writes the blocks that differ, leaving events in progress alone. Thermostats
    not named with `--not-dry` are dry runs: changes are only logged.
 

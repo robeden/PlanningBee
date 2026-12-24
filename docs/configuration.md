@@ -108,8 +108,10 @@ end.
 If a booking is in progress during a sync, its remaining blocks that day are
 left as they are.
 
-An ecobee schedule repeats weekly, so blocks earlier today are planned for the
-same day next week.
+Each sync plans whole days: the rest of today and the next six days. On a
+Thursday that is through Wednesday; on Friday, through Thursday. An ecobee
+schedule repeats weekly, so next week's Thursday isn't written until this one is
+over. Blocks earlier today are left as they are.
 
 ## Checking that changes stick
 
